@@ -1,0 +1,9 @@
+config.json
+seen_id.json
+results.json
+pixiv_results.html
+report_assets/
+build/
+dist/
+*.spec
+__pycache__/
