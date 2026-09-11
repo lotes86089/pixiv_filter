@@ -8,6 +8,74 @@ import pixiv_filter as app
 
 
 class StorageAndReportTests(unittest.TestCase):
+    def test_last_search_time_format_and_keyword_update(self):
+        settings = app.Settings(keyword_groups=[
+            {"name": "A", "keywords": [{"word": "cat", "enabled": True}]},
+            {"name": "B", "keywords": [{"word": "cat", "enabled": False}]},
+        ])
+        searched_at = "2026-09-05T12:34:56+08:00"
+        settings.mark_keyword_searched("cat", searched_at)
+        self.assertEqual(
+            [searched_at, searched_at],
+            [group["keywords"][0]["last_searched_at"] for group in settings.keyword_groups],
+        )
+        self.assertIn("2026-09-05 12:34:56", app.format_last_searched_at(searched_at))
+        self.assertEqual("尚未執行過搜尋", app.format_last_searched_at(""))
+
+    def test_worker_records_only_html_matches_in_seen(self):
+        captured = {}
+
+        class FakeClient:
+            def __init__(self, *_args):
+                pass
+
+            def search(self, _keyword, _page):
+                return [
+                    {"id": "low", "bookmarkCount": 500, "title": "Low", "userName": "A"},
+                    {"id": "high", "bookmarkCount": 501, "title": "High", "userName": "B", "illustType": 2, "pageCount": 2},
+                ]
+
+            def download_thumbnail(self, _work_id, _url):
+                return ""
+
+        settings = app.Settings(
+            keyword="tag",
+            enabled_keywords=["tag"],
+            bookmark_threshold=500,
+            seen_html_only_migrated=True,
+        )
+        with (
+            patch.object(app, "PixivClient", FakeClient),
+            patch.object(app, "load_seen", return_value={}),
+            patch.object(app, "load_results", return_value={}),
+            patch.object(app, "save_seen", side_effect=lambda value: captured.update(seen=dict(value))),
+            patch.object(app, "save_results", side_effect=lambda value: captured.update(results=dict(value))),
+            patch.object(app, "render_report"),
+            patch.object(app.Settings, "save"),
+        ):
+            app.SearchWorker(
+                settings,
+                lambda _message: None,
+                app.threading.Event(),
+                lambda keyword, searched_at: captured.update(
+                    searched_keyword=keyword, searched_at=searched_at
+                ),
+            ).run()
+        self.assertEqual({"high": None}, captured["seen"])
+        self.assertEqual({"high"}, set(captured["results"]))
+        self.assertEqual(2, captured["results"]["high"]["illust_type"])
+        self.assertEqual(2, captured["results"]["high"]["page_count"])
+        self.assertEqual("tag", captured["searched_keyword"])
+        self.assertTrue(captured["searched_at"])
+
+    def test_seen_migration_keeps_only_html_results(self):
+        migrated, removed = app.migrate_seen_to_html_results(
+            {"1": None, "2": None, "3": None},
+            {"2": {"id": "2"}, "3": {"id": "3"}},
+        )
+        self.assertEqual({"2": None, "3": None}, migrated)
+        self.assertEqual(1, removed)
+
     def test_rate_limit_uses_retry_after_then_succeeds(self):
         class FakeResponse:
             def __init__(self, status, headers=None):
@@ -43,6 +111,7 @@ class StorageAndReportTests(unittest.TestCase):
                 settings = app.Settings.load()
         self.assertEqual(1, settings.search_start_page)
         self.assertEqual(3, settings.search_end_page)
+        self.assertFalse(settings.seen_html_only_migrated)
 
     def test_pixiv_search_url_encodes_keyword(self):
         self.assertEqual(
@@ -72,6 +141,72 @@ class StorageAndReportTests(unittest.TestCase):
     def test_bookmark_threshold_is_strictly_greater(self):
         self.assertFalse(app.exceeds_bookmark_threshold(500, 500))
         self.assertTrue(app.exceeds_bookmark_threshold(501, 500))
+
+    def test_report_marks_ugoira_without_changing_title(self):
+        results = {"148594461": {
+            "id": "148594461",
+            "title": "超重力パイズリ！！",
+            "author": "Artist",
+            "bookmark_count": 999,
+            "illust_type": 2,
+            "create_date": "2026-09-05T00:00:00+00:00",
+            "keywords": ["tag"],
+            "thumbnail_file": "148594461.jpg",
+        }}
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "report.html"
+            with patch.object(app, "REPORT_PATH", path):
+                app.render_report(results, ["tag"])
+                report = path.read_text(encoding="utf-8")
+        self.assertIn('class="play-overlay"', report)
+        self.assertNotIn('class="ugoira-badge"', report)
+        self.assertNotIn("▶️超重力パイズリ！！", report)
+        self.assertIn(">超重力パイズリ！！</a>", report)
+
+    def test_ugoira_has_no_marker_without_thumbnail(self):
+        results = {"1": {
+            "id": "1", "title": "Animation", "author": "A", "bookmark_count": 600,
+            "illust_type": 2, "create_date": "", "keywords": ["tag"],
+        }}
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "report.html"
+            with patch.object(app, "REPORT_PATH", path):
+                app.render_report(results, ["tag"])
+                report = path.read_text(encoding="utf-8")
+        self.assertNotIn('class="ugoira-badge"', report)
+        self.assertNotIn('class="play-overlay"', report)
+
+    def test_ugoira_type_detection(self):
+        self.assertTrue(app.is_ugoira(2))
+        self.assertTrue(app.is_ugoira("2"))
+        self.assertFalse(app.is_ugoira(0))
+
+    def test_report_marks_multi_page_but_not_single_page_work(self):
+        results = {
+            "148766570": {
+                "id": "148766570", "title": "Two pages", "author": "A",
+                "bookmark_count": 3927, "illust_type": 0, "page_count": 2,
+                "create_date": "", "keywords": ["tag"],
+            },
+            "2": {
+                "id": "2", "title": "One page", "author": "B",
+                "bookmark_count": 1000, "illust_type": 0, "page_count": 1,
+                "create_date": "", "keywords": ["tag"],
+            },
+        }
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "report.html"
+            with patch.object(app, "REPORT_PATH", path):
+                app.render_report(results, ["tag"])
+                report = path.read_text(encoding="utf-8")
+        self.assertEqual(1, report.count('class="page-badge"'))
+        self.assertIn("▣ 2 張", report)
+        self.assertIn('title="此作品包含 2 張圖片"', report)
+
+    def test_page_count_normalization(self):
+        self.assertEqual(2, app.normalized_page_count("2"))
+        self.assertEqual(1, app.normalized_page_count(None))
+        self.assertEqual(1, app.normalized_page_count(0))
 
     def test_save_seen_keeps_latest_1000(self):
         with tempfile.TemporaryDirectory() as folder:

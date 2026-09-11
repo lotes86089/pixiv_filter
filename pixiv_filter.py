@@ -58,6 +58,7 @@ class Settings:
     search_end_page: int = DEFAULT_SEARCH_PAGES
     enabled_keywords: list[str] | None = None
     keyword_groups: list[dict] | None = None
+    seen_html_only_migrated: bool = True
 
     @classmethod
     def load(cls) -> "Settings":
@@ -83,6 +84,7 @@ class Settings:
                 search_end_page=int(raw.get("search_end_page", raw.get("search_pages", DEFAULT_SEARCH_PAGES))),
                 enabled_keywords=enabled_keywords,
                 keyword_groups=keyword_groups,
+                seen_html_only_migrated=bool(raw.get("seen_html_only_migrated", False)),
             )
         except (OSError, ValueError, TypeError, json.JSONDecodeError):
             return cls()
@@ -112,6 +114,14 @@ class Settings:
     def pages(self) -> range:
         return range(self.search_start_page, self.search_end_page + 1)
 
+    def mark_keyword_searched(self, keyword: str, searched_at: str) -> None:
+        for group in self.keyword_groups or []:
+            if not isinstance(group, dict):
+                continue
+            for item in group.get("keywords", []):
+                if isinstance(item, dict) and str(item.get("word", "")).strip() == keyword:
+                    item["last_searched_at"] = searched_at
+
 
 def load_seen() -> dict[str, None]:
     try:
@@ -125,6 +135,13 @@ def load_seen() -> dict[str, None]:
 
 def save_seen(seen: dict[str, None]) -> None:
     atomic_write_text(STATE_PATH, json.dumps(list(seen)[-MAX_SEEN_IDS:], ensure_ascii=False))
+
+
+def migrate_seen_to_html_results(
+    seen: dict[str, None], results: dict[str, dict]
+) -> tuple[dict[str, None], int]:
+    migrated = {work_id: None for work_id in seen if work_id in results}
+    return migrated, len(seen) - len(migrated)
 
 
 def load_results() -> dict[str, dict]:
@@ -153,9 +170,79 @@ def exceeds_bookmark_threshold(bookmark_count: int, threshold: int) -> bool:
     return bookmark_count > threshold
 
 
+def is_ugoira(illust_type: object) -> bool:
+    try:
+        return int(illust_type) == 2
+    except (TypeError, ValueError):
+        return False
+
+
+def normalized_page_count(value: object) -> int:
+    try:
+        return max(1, int(value))
+    except (TypeError, ValueError):
+        return 1
+
+
 def pixiv_search_url(keyword: str) -> str:
     encoded = quote(keyword.strip(), safe="")
     return f"https://www.pixiv.net/tags/{encoded}/artworks"
+
+
+def format_last_searched_at(value: str) -> str:
+    if not value:
+        return "尚未執行過搜尋"
+    try:
+        searched_at = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if searched_at.tzinfo is not None:
+            searched_at = searched_at.astimezone()
+        return f"上次搜尋：{searched_at.strftime('%Y-%m-%d %H:%M:%S')}"
+    except ValueError:
+        return "尚未執行過搜尋"
+
+
+class ToolTip:
+    def __init__(self, widget: tk.Widget, text: Callable[[], str]) -> None:
+        self.widget = widget
+        self.text = text
+        self.window: tk.Toplevel | None = None
+        self.after_id: str | None = None
+        widget.bind("<Enter>", self.schedule, add="+")
+        widget.bind("<Leave>", self.hide, add="+")
+        widget.bind("<ButtonPress>", self.hide, add="+")
+
+    def schedule(self, _event: tk.Event | None = None) -> None:
+        self.cancel()
+        self.after_id = self.widget.after(450, self.show)
+
+    def cancel(self) -> None:
+        if self.after_id is not None:
+            self.widget.after_cancel(self.after_id)
+            self.after_id = None
+
+    def show(self) -> None:
+        self.after_id = None
+        if self.window is not None or not self.widget.winfo_exists():
+            return
+        self.window = tk.Toplevel(self.widget)
+        self.window.overrideredirect(True)
+        self.window.attributes("-topmost", True)
+        ttk.Label(
+            self.window,
+            text=self.text(),
+            padding=(9, 5),
+            relief="solid",
+            borderwidth=1,
+        ).pack()
+        self.window.geometry(
+            f"+{self.widget.winfo_pointerx() + 12}+{self.widget.winfo_pointery() + 18}"
+        )
+
+    def hide(self, _event: tk.Event | None = None) -> None:
+        self.cancel()
+        if self.window is not None:
+            self.window.destroy()
+            self.window = None
 
 
 def render_report(results: dict[str, dict], keyword_order: Iterable[str] = ()) -> None:
@@ -172,6 +259,12 @@ def render_report(results: dict[str, dict], keyword_order: Iterable[str] = ()) -
         for item in items:
             work_id = html.escape(str(item.get("id", "")), quote=True)
             title = html.escape(str(item.get("title", "(無標題)")))
+            ugoira = is_ugoira(item.get("illust_type"))
+            page_count = normalized_page_count(item.get("page_count"))
+            page_badge = (
+                f'<span class="page-badge" title="此作品包含 {page_count} 張圖片">▣ {page_count} 張</span>'
+                if page_count > 1 else ""
+            )
             author = html.escape(str(item.get("author", "(未知作者)")))
             try:
                 count = int(item.get("bookmark_count", 0))
@@ -182,12 +275,14 @@ def render_report(results: dict[str, dict], keyword_order: Iterable[str] = ()) -
             thumbnail = ""
             if thumbnail_name:
                 thumbnail_src = html.escape(f"report_assets/{thumbnail_name}", quote=True)
+                play_overlay = '<span class="play-overlay" aria-hidden="true">▶</span>' if ugoira else ""
                 thumbnail = (
                     f'<a class="thumb" href="https://www.pixiv.net/artworks/{work_id}" target="_blank" '
-                    f'rel="noopener noreferrer"><img src="{thumbnail_src}" alt="{title}" loading="lazy"></a>'
+                    f'rel="noopener noreferrer"><img src="{thumbnail_src}" alt="{title}" loading="lazy">'
+                    f'{play_overlay}</a>'
                 )
             cards.append(
-                f'<article class="card">{thumbnail}<div class="details"><h3><a href="https://www.pixiv.net/artworks/{work_id}" '
+                f'<article class="card">{page_badge}{thumbnail}<div class="details"><h3><a href="https://www.pixiv.net/artworks/{work_id}" '
                 f'target="_blank" rel="noopener noreferrer">{title}</a></h3>'
                 f'<p>作者：{author}</p><p class="count">收藏數：{count:,}</p>'
                 f'<p>作品日期：{created or "未知"}</p></div></article>'
@@ -206,8 +301,10 @@ def render_report(results: dict[str, dict], keyword_order: Iterable[str] = ()) -
 *{{box-sizing:border-box}}body{{margin:0;background:var(--bg);color:var(--ink);font-family:"Microsoft JhengHei UI",sans-serif}}
 main{{max-width:1180px;margin:auto;padding:32px 22px 60px}}header{{margin-bottom:30px}}h1{{margin-bottom:6px}}header p,p{{color:var(--muted)}}
 section{{margin-top:32px}}h2{{border-left:5px solid var(--accent);padding-left:12px}}h2 span{{font-size:.7em;color:var(--muted)}}
-.grid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:14px}}.card{{background:var(--panel);border-radius:12px;overflow:hidden;box-shadow:0 3px 15px #252a3b12}}.details{{padding:17px}}
-.thumb{{display:block;aspect-ratio:4/3;background:#e8eaf0;overflow:hidden}}.thumb img{{display:block;width:100%;height:100%;object-fit:cover;transition:transform .2s}}.thumb:hover img{{transform:scale(1.025)}}
+.grid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:14px}}.card{{position:relative;background:var(--panel);border-radius:12px;overflow:hidden;box-shadow:0 3px 15px #252a3b12}}.details{{padding:17px}}
+.thumb{{position:relative;display:block;aspect-ratio:4/3;background:#e8eaf0;overflow:hidden}}.thumb img{{display:block;width:100%;height:100%;object-fit:cover;transition:transform .2s}}.thumb:hover img{{transform:scale(1.025)}}
+.page-badge{{position:absolute;z-index:3;top:10px;left:10px;padding:5px 9px;border-radius:999px;background:#252936dc;color:#fff;font-size:.82rem;font-weight:700;box-shadow:0 2px 8px #11182755}}
+.play-overlay{{position:absolute;z-index:2;left:50%;top:50%;display:grid;place-items:center;width:54px;height:54px;transform:translate(-50%,-50%);border-radius:50%;background:#1a1429a8;color:#fff;font-size:24px;padding-left:4px;box-shadow:0 3px 12px #0006;transition:transform .2s,background .2s}}.thumb:hover .play-overlay{{transform:translate(-50%,-50%) scale(1.08);background:#7251c7dc}}
 .card h3{{margin:0 0 14px;font-size:1.05rem}}a{{color:#087dca;text-decoration:none}}a:visited{{color:#7b4bb7}}a:hover{{text-decoration:underline}}.card p{{margin:7px 0}}.count{{color:#d44971!important;font-weight:700}}.empty{{background:#fff;padding:24px;border-radius:12px}}
 </style></head><body><main><header><h1>Pixiv 篩選結果</h1><p>依關鍵字分類，各分類內按作品日期由新到舊排列。產生時間：{generated}</p></header>{body}</main></body></html>"""
     atomic_write_text(REPORT_PATH, document)
@@ -323,14 +420,30 @@ class PixivClient:
 
 
 class SearchWorker:
-    def __init__(self, settings: Settings, log: Callable[[str], None], stop_event: threading.Event) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        log: Callable[[str], None],
+        stop_event: threading.Event,
+        keyword_searched: Callable[[str, str], None] | None = None,
+    ) -> None:
         self.settings = settings
         self.log = log
         self.stop_event = stop_event
+        self.keyword_searched = keyword_searched
 
     def run(self) -> None:
         seen = load_seen()
         results = load_results()
+        if not self.settings.seen_html_only_migrated:
+            seen, removed_count = migrate_seen_to_html_results(seen, results)
+            save_seen(seen)
+            self.settings.seen_html_only_migrated = True
+            self.settings.save()
+            self.log(
+                f"seen_id 已完成一次性遷移：移除 {removed_count} 個未曾收錄於 HTML 的舊 ID，"
+                f"保留 {len(seen)} 個已收錄 ID。"
+            )
         client = PixivClient(self.settings.php_sessid, self.log, self.stop_event)
         matched = 0
         inspected = 0
@@ -338,6 +451,11 @@ class SearchWorker:
             for keyword in self.settings.keywords():
                 if self.stop_event.is_set():
                     break
+                searched_at = datetime.now().astimezone().isoformat(timespec="seconds")
+                self.settings.mark_keyword_searched(keyword, searched_at)
+                self.settings.save()
+                if self.keyword_searched is not None:
+                    self.keyword_searched(keyword, searched_at)
                 self.log(f"開始搜尋「{keyword}」。")
                 pages = list(self.settings.pages())
                 for progress, page in enumerate(pages, start=1):
@@ -356,21 +474,41 @@ class SearchWorker:
                             continue
                         if work_id in seen:
                             if work_id in results:
-                                existing_keywords = results[work_id].get("keywords", [])
-                                results[work_id]["keywords"] = list(dict.fromkeys([*existing_keywords, keyword]))
-                                thumbnail_file = str(results[work_id].get("thumbnail_file", ""))
-                                if not thumbnail_file or not (ASSETS_DIR / Path(thumbnail_file).name).exists():
+                                record = results[work_id]
+                                existing_keywords = record.get("keywords", [])
+                                record["keywords"] = list(dict.fromkeys([*existing_keywords, keyword]))
+                                if record.get("illust_type") is None and work.get("illustType") is not None:
+                                    record["illust_type"] = work.get("illustType")
+                                if record.get("page_count") is None and work.get("pageCount") is not None:
+                                    record["page_count"] = work.get("pageCount")
+                                thumbnail_file = str(record.get("thumbnail_file", ""))
+                                needs_thumbnail = (
+                                    not thumbnail_file
+                                    or not (ASSETS_DIR / Path(thumbnail_file).name).exists()
+                                )
+                                if (
+                                    needs_thumbnail
+                                    or record.get("illust_type") is None
+                                    or record.get("page_count") is None
+                                ):
                                     try:
                                         detail = client.details(work_id)
+                                        record["illust_type"] = detail.get(
+                                            "illustType", record.get("illust_type")
+                                        )
+                                        record["page_count"] = normalized_page_count(
+                                            detail.get("pageCount", record.get("page_count"))
+                                        )
                                         thumbnail_url = str(
                                             detail.get("urls", {}).get("small")
                                             or work.get("urls", {}).get("small")
                                             or ""
                                         )
-                                        results[work_id]["thumbnail_file"] = client.download_thumbnail(
-                                            work_id, thumbnail_url
-                                        )
-                                        self.log(f"已補上舊結果 {work_id} 的縮圖。")
+                                        if needs_thumbnail:
+                                            record["thumbnail_file"] = client.download_thumbnail(
+                                                work_id, thumbnail_url
+                                            )
+                                        self.log(f"已補上舊結果 {work_id} 的作品資料。")
                                     except PixivRateLimitError:
                                         raise
                                     except (requests.RequestException, ValueError, RuntimeError, OSError) as exc:
@@ -383,6 +521,10 @@ class SearchWorker:
                             else:
                                 detail = client.details(work_id)
                             bookmark_count = int(detail.get("bookmarkCount", work.get("bookmarkCount", 0)) or 0)
+                            illust_type = detail.get("illustType", work.get("illustType"))
+                            page_count = normalized_page_count(
+                                detail.get("pageCount", work.get("pageCount"))
+                            )
                             create_date = str(detail.get("createDate", work.get("createDate", "")))
                             title = str(detail.get("title", work.get("title", "(無標題)")))
                             author = str(detail.get("userName", work.get("userName", "(未知作者)")))
@@ -404,20 +546,22 @@ class SearchWorker:
                                     "title": title,
                                     "author": author,
                                     "bookmark_count": bookmark_count,
+                                    "illust_type": illust_type,
+                                    "page_count": page_count,
                                     "create_date": create_date,
                                     "found_at": record.get("found_at") or datetime.now().astimezone().isoformat(timespec="seconds"),
                                     "thumbnail_file": thumbnail_file,
                                 })
                                 record["keywords"] = list(dict.fromkeys([*record.get("keywords", []), keyword]))
                                 results[work_id] = record
+                                seen[work_id] = None
                                 matched += 1
                                 self.log(f"收錄：{title}（收藏數 {bookmark_count:,}）。")
                         except PixivRateLimitError:
                             raise
                         except (requests.RequestException, ValueError, RuntimeError) as exc:
-                            self.log(f"作品 {work_id} 詳細資料讀取失敗，這次不標記為已檢查：{exc}")
+                            self.log(f"作品 {work_id} 詳細資料讀取失敗，不加入 HTML 或 seen_id：{exc}")
                             continue
-                        seen[work_id] = None
             save_seen(seen)
             save_results(results)
             render_report(results, self.settings.keywords())
@@ -449,6 +593,7 @@ class Application(tk.Tk):
         self.minsize(680, 560)
         self.settings = Settings.load()
         self.log_queue: queue.Queue[str] = queue.Queue()
+        self.keyword_time_queue: queue.Queue[tuple[str, str]] = queue.Queue()
         self.worker_thread: threading.Thread | None = None
         self.stop_event: threading.Event | None = None
         self.build_ui()
@@ -588,7 +733,12 @@ class Application(tk.Tk):
         valid_items = keyword_items if isinstance(keyword_items, list) else []
         for item in valid_items:
             if isinstance(item, dict):
-                self.add_keyword_row(group, str(item.get("word", "")), bool(item.get("enabled", False)))
+                self.add_keyword_row(
+                    group,
+                    str(item.get("word", "")),
+                    bool(item.get("enabled", False)),
+                    last_searched_at=str(item.get("last_searched_at", "")),
+                )
         if not collapsed:
             body.pack(fill="x")
         self.sync_group_checkbox(group)
@@ -599,6 +749,7 @@ class Application(tk.Tk):
         word: str = "",
         enabled: bool = True,
         prompt: bool = False,
+        last_searched_at: str = "",
     ) -> None:
         body = group["body"]
         assert isinstance(body, ttk.Frame)
@@ -610,6 +761,7 @@ class Application(tk.Tk):
             "frame": row_frame,
             "enabled": enabled_var,
             "word": word_var,
+            "last_searched_at": last_searched_at,
         }
         drag_handle = ttk.Label(row_frame, text="☰", cursor="fleur", width=3, anchor="center")
         drag_handle.pack(side="left")
@@ -623,6 +775,10 @@ class Application(tk.Tk):
         )
         keyword_button.pack(side="left", fill="x", expand=True, padx=(4, 6))
         row["keyword_button"] = keyword_button
+        row["tooltip"] = ToolTip(
+            keyword_button,
+            lambda: format_last_searched_at(str(row.get("last_searched_at", ""))),
+        )
         ttk.Button(row_frame, text="編輯", width=5, command=lambda: self.edit_keyword(row)).pack(side="left")
         ttk.Button(row_frame, text="刪除", width=5, command=lambda: self.remove_keyword_row(group, row)).pack(side="right")
         rows = group["keywords"]
@@ -649,8 +805,11 @@ class Application(tk.Tk):
         value = simpledialog.askstring(APP_NAME, "輸入關鍵字：", initialvalue=word_var.get(), parent=self)
         if value is None:
             return
-        word_var.set(value.strip())
-        button.configure(text=value.strip() or "（點此設定關鍵字）")
+        new_word = value.strip()
+        if new_word != word_var.get().strip():
+            row["last_searched_at"] = ""
+        word_var.set(new_word)
+        button.configure(text=new_word or "（點此設定關鍵字）")
 
     def bind_drag_handle(
         self,
@@ -871,7 +1030,11 @@ class Application(tk.Tk):
                 word = word_var.get().strip()
                 if not word:
                     continue
-                saved_items.append({"word": word, "enabled": enabled_var.get()})
+                saved_items.append({
+                    "word": word,
+                    "enabled": enabled_var.get(),
+                    "last_searched_at": str(row.get("last_searched_at", "")),
+                })
                 if word not in words:
                     words.append(word)
                 if enabled_var.get() and word not in enabled_words:
@@ -904,6 +1067,7 @@ class Application(tk.Tk):
             search_end_page=end_page,
             enabled_keywords=enabled_words,
             keyword_groups=saved_groups,
+            seen_html_only_migrated=self.settings.seen_html_only_migrated,
         )
 
     def save_settings(self) -> bool:
@@ -931,7 +1095,12 @@ class Application(tk.Tk):
             messagebox.showwarning(APP_NAME, "請填寫 Pixiv PHPSESSID 後再開始搜尋。")
             return
         self.stop_event = threading.Event()
-        worker = SearchWorker(self.settings, self.enqueue_log, self.stop_event)
+        worker = SearchWorker(
+            self.settings,
+            self.enqueue_log,
+            self.stop_event,
+            self.enqueue_keyword_search_time,
+        )
         self.worker_thread = threading.Thread(target=self.run_worker, args=(worker,), daemon=True)
         self.worker_thread.start()
         self.start_button.configure(state="disabled")
@@ -972,7 +1141,23 @@ class Application(tk.Tk):
     def enqueue_log(self, message: str) -> None:
         self.log_queue.put(f"[{time.strftime('%H:%M:%S')}] {message}\n")
 
+    def enqueue_keyword_search_time(self, keyword: str, searched_at: str) -> None:
+        self.keyword_time_queue.put((keyword, searched_at))
+
+    def apply_keyword_search_time(self, keyword: str, searched_at: str) -> None:
+        for group in self.keyword_groups:
+            rows = group["keywords"]
+            assert isinstance(rows, list)
+            for row in rows:
+                word_var = row["word"]
+                assert isinstance(word_var, tk.StringVar)
+                if word_var.get().strip() == keyword:
+                    row["last_searched_at"] = searched_at
+
     def flush_logs(self) -> None:
+        while not self.keyword_time_queue.empty():
+            keyword, searched_at = self.keyword_time_queue.get_nowait()
+            self.apply_keyword_search_time(keyword, searched_at)
         while not self.log_queue.empty():
             self.log_text.configure(state="normal")
             self.log_text.insert("end", self.log_queue.get_nowait())
